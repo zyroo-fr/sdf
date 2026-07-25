@@ -15,7 +15,10 @@ from datetime import datetime
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from rich.color import ColorParseError, ColorTriplet
 from rich.markup import escape
+from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.content import Content
@@ -29,8 +32,10 @@ from textual.widgets import (
 )
 from textual.widgets._markdown import MarkdownFence
 from textual.widgets.text_area import Selection, TextAreaTheme
+from textual.strip import Strip
 
 from .config import Config
+from .themes import register_official_themes
 
 
 # Language -> (comment open, comment close). Close is "" for line comments.
@@ -61,6 +66,72 @@ SURROUND = {
     "{": ("{", "}"), "}": ("{", "}"),
     "<": ("<", ">"), ">": ("<", ">"),
 }
+
+
+class SafeTextAreaTheme(TextAreaTheme):
+    """TextAreaTheme that (a) never crashes on themes exposing no usable surface
+    and (b) lets the terminal show through the editor when it is transparent.
+
+    Textual's TextAreaTheme.apply_css re-derives the editor's base style from
+    the resolved CSS on every render and, when the background is not a concrete
+    colour, falls back to `app.current_theme.surface`. Some built-in themes
+    leave that surface unusable: textual-dark / textual-light expose None (the
+    real colour is derived only as a CSS variable), and textual-ansi sets the
+    literal string 'ansi_default'. Both make the stock apply_css raise
+    (AssertionError / ColorParseError) on every paint, so merely switching to
+    one of those themes takes the whole app down. We run the normal path and,
+    if it blows up, drop in a concrete style so the editor stays usable.
+
+    Then, when the editor's own background is transparent, we clear the fill
+    colour (bgcolor=None) on the line and gutter styles and drop the solid
+    cursor-line highlight. TextArea always paints each line from base_style, so
+    without this the text area stays an opaque rectangle even with a transparent
+    CSS background; a None fill makes the terminal show straight through."""
+
+    def apply_css(self, text_area: "TextArea") -> None:  # noqa: F821
+        try:
+            super().apply_css(text_area)
+        except (AssertionError, ColorParseError):
+            base = text_area.rich_style or Style()
+            self.base_style = Style(color=base.color or "#f3f3f3", bgcolor="#1e1e1e")
+            self.gutter_style = self.base_style.copy()
+        bg = text_area.styles.background
+        if bg is not None and getattr(bg, "a", 1) == 0:
+            base_color = self.base_style.color if self.base_style else None
+            gutter_color = self.gutter_style.color if self.gutter_style else base_color
+            self.base_style = Style(color=base_color, bgcolor=None)      # no fill
+            self.gutter_style = Style(color=gutter_color, bgcolor=None)
+            self.cursor_line_style = None   # no solid bar across the current line
+
+
+_BLACK = ColorTriplet(0, 0, 0)
+
+
+def _is_black(bgcolor) -> bool:
+    """True for pure black in either colour space: #000000 truecolor or ANSI
+    colour 0. Both are what Textual's `transparent` flattens to (ANSI themes use
+    the palette form); ANSI `default` (number None) is left alone."""
+    return bgcolor is not None and (bgcolor.triplet == _BLACK or bgcolor.number == 0)
+
+
+def _strip_background(strip: Strip) -> Strip:
+    """Return `strip` with every *black* background removed (unchanged if none).
+
+    Textual flattens the `transparent` colour to opaque black when a widget
+    paints its background (Color(0,0,0,0).rich_color == #000000), so ordinary
+    widgets can never be see-through on their own. We rewrite that black fill to
+    no background (keeping the foreground colour and text styles) so the terminal
+    shows straight through. Only black is cleared, so real backgrounds — the
+    selection highlight, heading tints, code-fence panels — are preserved."""
+    if not any(seg.style is not None and _is_black(seg.style.bgcolor) for seg in strip):
+        return strip
+    segments = []
+    for seg in strip:
+        style = seg.style
+        if style is not None and _is_black(style.bgcolor):
+            style = style.without_color + Style(color=style.color)
+        segments.append(Segment(seg.text, style, seg.control))
+    return Strip(segments, strip.cell_length)
 
 
 class CodeEditor(TextArea):
@@ -638,7 +709,10 @@ ROTATION_LABELS = ["left", "top", "right", "bottom"]  # where the editor sits
 # Shortcut hint boxes (rendered with console markup).
 # Split so the preview-only shortcuts (view/rotate/ratio) can be dropped for files
 # with no preview (anything other than markdown or PDF).
-_HINTS_HEAD = ("[b]^s[/b] Save  [b]^c/^v/^x[/b] Copy/Paste/Cut  [b]^k[/b] Del-line  "
+# Paste is Ctrl+Shift+V, not Ctrl+V: Ctrl+C copies the selection to the *system*
+# clipboard (OSC 52), and the terminal's own paste (Ctrl+Shift+V) is what pastes
+# that system clipboard back; plain Ctrl+V only sees Textual's in-app clipboard.
+_HINTS_HEAD = ("[b]^s[/b] Save  [b]^c[/b] Copy  [b]^⇧v[/b] Paste  [b]^x[/b] Cut  [b]^k[/b] Del-line  "
                "[b]^r[/b] Search  [b]^e[/b] Files  [b]^g[/b] Focus  ")
 _HINTS_PREVIEW = "[b]^f[/b] View  [b]^b[/b] Rotate  [b]^w[/b] Width  "
 _HINTS_TAIL = "[b]^o[/b] Mode  [b]^p[/b] Palette  [b]^q[/b] Quit"
@@ -861,7 +935,18 @@ class SdfApp(App):
     /* Remove the clickable header icon; the command palette stays on ctrl+p. */
     HeaderIcon { display: none; }
 
-    /* Per-region transparency (id/type + class beats the base background rule). */
+    /* Per-region transparency (id/type + class beats the base background rule).
+       The editor needs SafeTextAreaTheme to actually show through (TextArea
+       fills its lines from the theme's base_style, so a transparent CSS
+       background alone is not enough). The preview needs _strip_background on
+       its rendered lines for the same reason: Textual flattens 'transparent' to
+       opaque black (Color(0,0,0,0).rich_color == #000000) when a widget paints
+       its own background, so a Markdown view would otherwise be a black
+       rectangle. The App node is handled imperatively in _apply_transparency
+       (app-level CSS styles the App's descendants, never the App node itself) —
+       essential because a transparent Screen defers its background to
+       App.render(), so without it the opaque theme background still shows
+       behind everything. */
     #editor.transparent,
     #preview.transparent,
     #preview-md.transparent,
@@ -1077,17 +1162,24 @@ class SdfApp(App):
         self._search_status = self.query_one("#search-status", SearchNav)
         self._search_box.border_title = "Search"
         self._base_screen = self.screen
+        # Authentic official palettes (catppuccin, gruvbox, nord, ...), overriding
+        # Textual's approximations, before a theme is selected.
+        register_official_themes(self)
         # Theme: CLI override, else config, else the gruvbox default.
         theme = self._cli_theme if self._cli_theme in self.available_themes \
             else self._config.get("theme")
         self.theme = theme if theme in self.available_themes else DEFAULT_THEME
         # Syntax colors that keep the editor's own (gruvbox) background: reuse
         # monokai's token colors but no base style, so the CSS bg shows through.
+        # SafeTextAreaTheme guards against themes (textual-ansi / -dark / -light)
+        # whose surface is None or 'ansi_default' and would otherwise crash the
+        # editor's per-render apply_css on theme switch.
         self.editor.register_theme(
-            TextAreaTheme(name="sdf",
-                          syntax_styles=TextAreaTheme.get_builtin_theme("monokai").syntax_styles))
+            SafeTextAreaTheme(name="sdf",
+                              syntax_styles=TextAreaTheme.get_builtin_theme("monokai").syntax_styles))
         self.editor.theme = "sdf"
         self.preview_scroll.border_title = "Preview"
+        self._install_transparent_compositor()
         self._load_file(self._path, initial=True)
         self._apply_layout()
         self._apply_transparency()
@@ -1854,9 +1946,66 @@ class SdfApp(App):
 
     # ----------------------------------------------------------- transparency
     def _apply_transparency(self) -> None:
-        """Simple on/off: everything transparent, or nothing."""
+        """Let the terminal background show through the whole UI (or not).
+
+        Two things need care beyond flipping a CSS class:
+
+        * The App node. A transparent Screen defers its background to
+          App.render(), which paints App.styles.background. But app-level CSS
+          only styles the App's *descendants*, never the App node itself, so a
+          `.transparent` class on it does nothing. We therefore drive the App's
+          background imperatively; without this the opaque theme $background
+          keeps showing behind everything and nothing is see-through.
+        * The editor. A transparent CSS background is not enough: TextArea fills
+          every line from its theme's base_style, so it stays an opaque
+          rectangle. SafeTextAreaTheme reacts to the transparent background and
+          clears the fill. Its cached lines were rendered opaque though, so the
+          cache must be dropped for the change to show.
+        * Everything else (preview, header, hints, ...). Same root problem, but
+          these are ordinary widgets whose backgrounds are painted by the
+          compositor, not their render_line, so per-widget tricks miss the black
+          that leaks through sub-widgets. Instead _install_transparent_compositor
+          hooks the one place every screen update passes through and strips the
+          black from the final output."""
         managed = [self._base_screen, self.editor, self.preview_scroll, self.preview,
                    self.sidebar, self.filetree, self._header,
                    self._hints_general, self._hints_files]
         for widget in managed:
             widget.set_class(self._transparent, "transparent")
+        if self._transparent:
+            self.styles.background = "transparent"
+        else:
+            self.styles.clear_rule("background")  # revert to the theme's $background
+        # Force the editor to repaint: its per-line cache is keyed on the theme
+        # name (unchanged here), so stale opaque/transparent lines would linger.
+        if getattr(self.editor, "_line_cache", None) is not None:
+            self.editor._line_cache.clear()
+        self.editor.refresh()
+        # Repaint the whole screen so the compositor re-runs through the hook
+        # (regions left un-dirtied would otherwise keep their pre-toggle fill).
+        self._base_screen.refresh(layout=True)
+
+    def _install_transparent_compositor(self) -> None:
+        """Make the terminal show through the UI by stripping the black that
+        Textual paints for transparent backgrounds. Hooked on the screen
+        compositor's _render_chops — the single point every full/partial update
+        passes through — so it needs no per-widget wrapping and survives widget
+        rebuilds (Markdown blocks) with no caching races. Installed once; it
+        self-adjusts, doing nothing while transparency is off."""
+        compositor = self._base_screen._compositor
+        if getattr(compositor, "_sdf_chops_wrapped", False):
+            return
+        compositor._sdf_chops_wrapped = True
+        original = compositor._render_chops
+
+        def _render_chops(crop, is_rendered_line):
+            chops = original(crop, is_rendered_line)
+            if not self._transparent:
+                return chops
+            return [
+                {cut: (_strip_background(strip) if strip is not None else strip)
+                 for cut, strip in chop.items()}
+                for chop in chops
+            ]
+
+        compositor._render_chops = _render_chops

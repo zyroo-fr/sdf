@@ -244,12 +244,37 @@ async def _features(tmpdir) -> None:
     appT = SdfApp(path=str(doc))
     async with appT.run_test() as pilot:
         await pilot.pause()
-        assert appT._transparent is False and not appT.editor.has_class("transparent")
+        assert appT._transparent is False and not appT._base_screen.has_class("transparent")
         appT.action_toggle_transparency()  # on (commande de la palette)
         await pilot.pause()
         assert appT._transparent is True
+        # Tout devient transparent, éditeur compris.
         for w in (appT.editor, appT.preview_scroll, appT._header, appT._hints_general, appT._base_screen):
             assert w.has_class("transparent"), "transparence non appliquée à tout"
+        # SafeTextAreaTheme doit vider le fond des lignes pour laisser voir le
+        # terminal à travers l'éditeur (sinon TextArea reste un rectangle plein).
+        assert appT.editor._theme.base_style.bgcolor is None, "fond de l'éditeur non transparent"
+        # Le nœud App lui-même est piloté impérativement (le CSS applicatif ne le
+        # cible jamais); sans ça un Screen transparent laisse voir $background.
+        assert appT.styles.background.a == 0, "fond de l'App non transparent"
+        # Le compositeur de l'écran est hooké pour retirer le noir opaque que
+        # Textual peint pour un fond transparent : c'est ça qui rend toute l'UI
+        # (en-tête, preview, hints, ...) réellement traversante, sans laisser de
+        # rectangles noirs selon le thème. On vérifie le hook + le rendu réel.
+        assert getattr(appT._base_screen._compositor, "_sdf_chops_wrapped", False), \
+            "compositeur transparent non installé"
+        appT._base_screen.refresh(layout=True)
+        await pilot.pause(); await asyncio.sleep(0.3); await pilot.pause()
+        # On mesure la sortie réelle (render_strips passe par _render_chops hooké),
+        # pas get_style_at qui lit les widgets directement sans le hook.
+        black = sum(
+            len(seg.text)
+            for strip in appT.screen._compositor.render_strips()
+            for seg in strip
+            if seg.style is not None and seg.style.bgcolor is not None
+            and (seg.style.bgcolor.triplet == (0, 0, 0) or seg.style.bgcolor.number == 0)
+        )
+        assert black == 0, f"il reste {black} cellules noires en transparence"
         assert "Transparency" in [c.title for c in appT.get_system_commands(appT.screen)], \
             "commande Transparency absente de la palette"
         appT.action_toggle_transparency()  # off
@@ -257,6 +282,47 @@ async def _features(tmpdir) -> None:
         assert appT._transparent is False
         for w in (appT.editor, appT.preview_scroll, appT._header, appT._hints_general, appT._base_screen):
             assert not w.has_class("transparent"), "transparence non retirée"
+        assert appT.styles.background.a == 1, "fond de l'App non restauré"
+        appT.screen._compositor.render_strips()  # force un rendu -> apply_css
+        assert appT.editor._theme.base_style.bgcolor is not None, "fond éditeur non restauré"
+
+    # --- Transparence sous textual-dark : ce thème n'expose ni surface ni
+    # background (dérivés au runtime), ce qui faisait planter le rendu d'un
+    # éditeur transparent. On force un rendu pour verrouiller la non-régression.
+    appTD = SdfApp(path=str(doc), theme="textual-dark")
+    async with appTD.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        appTD.action_toggle_transparency()  # on
+        await pilot.pause()
+        appTD.screen._compositor.render_strips()  # rendu réel: ne doit pas lever
+        assert appTD.styles.background.a == 0, "App non transparente sous textual-dark"
+
+    # --- SafeTextAreaTheme : apply_css ne doit jamais planter sur un thème dont
+    # la surface est None ou 'ansi_default' (ce qui plantait tout l'éditeur au
+    # changement de thème). On reproduit la condition live exacte.
+    from sdf.app import SafeTextAreaTheme
+    from textual.widgets.text_area import TextAreaTheme
+    from rich.style import Style
+    from textual.color import Color
+
+    class _Theme:  surface = "ansi_default"
+    class _App:    current_theme = _Theme()
+    class _Styles: background = Color(0, 0, 0, 1)   # opaque -> chemin fallback concret
+    class _FakeTA:
+        rich_style = Style()   # color=None, bgcolor=None -> déclenche le fallback
+        app = _App()
+        styles = _Styles()
+        def get_component_rich_style(self, *a, **k): return None
+
+    stock = TextAreaTheme(name="stock")
+    try:
+        stock.apply_css(_FakeTA())
+        raise AssertionError("le stock TextAreaTheme aurait dû planter (garde-fou)")
+    except Exception as exc:  # noqa: BLE001
+        assert type(exc).__name__ == "ColorParseError", f"attendu ColorParseError: {exc!r}"
+    safe = SafeTextAreaTheme(name="safe")
+    safe.apply_css(_FakeTA())  # ne doit pas lever
+    assert safe.base_style.bgcolor is not None, "SafeTextAreaTheme laisse un fond None"
 
     # --- UI Splitmark: titres de bordure + numéros de ligne + indicateur ratio
     appS = SdfApp(path=str(doc))
